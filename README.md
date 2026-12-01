@@ -178,7 +178,7 @@ Local reproduction uses `hyperlooptraintest.py` and needs the same prerequisites
 | `url` | Train-test directory URL on alimonitor. |
 | `--config FILE` | JSON file with `api_key` and `model` (default: `traincrash.json` next to the script). |
 
-## `alicemeetingassistant.py`
+## `indico_assistant.py`
 
 Answers questions about ALICE meetings on [Indico](https://indico.cern.ch) with an AI agent, for example "What's going on in the ALICE Physics Forum?" or "What did the last PWG-HF meeting discuss?". The agent reads Indico through its HTTP export API (`/export/categ/…`, `/export/event/…`). It lists the meetings in a category and its subcategories, gives a breakdown of the contributions with links to the slides, and reads the slides (PDF or PPTX) when the question is about their content. It can also find every contribution of one collaborator, either in one meeting or across a date range.
 
@@ -186,10 +186,11 @@ By default it searches the whole **ALICE Meetings** category (`6746`), including
 
 ### Quickstart
 
-Copy the example config. Set the LLM key and model (OpenRouter, or the CERN AI gateway with `base_url`), plus an Indico token:
+Copy the example config into the private `.dir` directory. Set the LLM key and model (OpenRouter, or the CERN AI gateway with `base_url`), plus an Indico token:
 
 ```bash
-cp alicemeetingassistant.json.example alicemeetingassistant.json
+mkdir -p .dir
+cp -n indico_assistant.json.example .dir/indico_assistant.json
 ```
 
 ```json
@@ -204,23 +205,27 @@ cp alicemeetingassistant.json.example alicemeetingassistant.json
 Most ALICE categories are protected, so without a token only public meetings are visible. To create a token, go to Indico → *My profile* → *Personal Tokens*. Give it the scopes **Classic API (read only)** (`read:legacy_api`) and **Everything (only GET)** (`read:everything`). The second scope is needed to download slides. The token can also be set with the `INDICO_TOKEN` environment variable.
 
 ```bash
-python alicemeetingassistant.py "What's going on in the ALICE Physics Forum?"
-python alicemeetingassistant.py "Summarise the slides of the last PWG-LF meeting"
-python alicemeetingassistant.py "All contributions of Jane Doe in https://indico.cern.ch/event/1234567/"
-python alicemeetingassistant.py                 # interactive chat
+python indico_assistant.py "What's going on in the ALICE Physics Forum?"
+python indico_assistant.py "Summarise the slides of the last PWG-LF meeting"
+python indico_assistant.py "All contributions of Jane Doe in https://indico.cern.ch/event/1234567/"
+python indico_assistant.py                 # interactive chat
 ```
 
 Without a question, the script opens an interactive chat in the terminal. Answers stream in as rendered Markdown, each Indico call is shown while it runs, and follow-up questions keep the context ("now summarise the second talk"). Commands: `/multiline`, `/cp` (copy the last answer), `/usage`, `/exit`. Input history is kept across sessions.
 
+### CERN Mattermost slash commands
+
+The shared Mattermost listener and launcher are in [`server/`](server/). They serve `/indico_assistant` now and can host other slash commands through separate handlers. See the [server README](server/README.md) for configuration, launch instructions, and the handler interface.
+
 If a group name has no exact match on Indico, the agent uses the closest proxy (acronyms, abbreviations, reordered words, e.g. "Nuclei, Exotica and Spectra PAG" → "NuSpEx PAG") and says which one it used.
 
-The script auto-bootstraps a virtual environment at `.venv_alicemeetingassistant` and installs `pydantic-ai`, `requests`, `pypdf` and `python-pptx` on first run.
+The script auto-bootstraps a virtual environment at `.venv_indico_assistant` and installs `pydantic-ai`, `requests`, `pypdf`, `python-pptx` and `PyYAML` on first run. An existing `.venv_alicemeetingassistant` is reused until you replace it.
 
 ### Options
 
 | Flag | Description |
 |---|---|
 | `question` | Question about ALICE meetings. Omit it to open the chat. |
-| `--config FILE` | JSON file with `api_key`, `model`, optional `base_url` and `indico_token` (default: `alicemeetingassistant.json` next to the script). |
+| `--config FILE` | JSON file with `api_key`, `model`, optional `base_url` and `indico_token` (default: `.dir/indico_assistant.json` next to the script). |
 | `--category ID` | Default Indico category to search (default: `6746`, ALICE Meetings). |
 | `--chat` | After answering `question`, continue in the chat with the same context. |
