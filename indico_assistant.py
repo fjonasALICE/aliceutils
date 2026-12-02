@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-alicemeetingassistant.py - Answer questions about ALICE meetings on Indico with an AI agent.
+indico_assistant.py - Answer questions about ALICE meetings on Indico with an AI agent.
 
 Usage:
-    python alicemeetingassistant.py "What's going on in the ALICE Physics Forum?"
-    python alicemeetingassistant.py "Summarise the last PWG-LF meeting"
-    python alicemeetingassistant.py "Contributions of Jane Doe in https://indico.cern.ch/event/1234567/"
-    python alicemeetingassistant.py --chat
-    python alicemeetingassistant.py "<question>" --config alicemeetingassistant.json
+    python indico_assistant.py "What's going on in the ALICE Physics Forum?"
+    python indico_assistant.py "Summarise the last PWG-LF meeting"
+    python indico_assistant.py "Contributions of Jane Doe in https://indico.cern.ch/event/1234567/"
+    python indico_assistant.py --chat
+    python indico_assistant.py "<question>" --config .dir/indico_assistant.json
 """
 
 import os
@@ -18,13 +18,19 @@ import subprocess
 # Bootstrap: ensure we're running inside a venv with pydantic-ai + requests
 # ---------------------------------------------------------------------------
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-VENV_DIR = os.path.join(SCRIPT_DIR, ".venv_alicemeetingassistant")
-DEPENDENCIES = ["pydantic-ai", "requests", "pypdf", "python-pptx"]
+VENV_DIR = os.path.join(SCRIPT_DIR, ".venv_indico_assistant")
+LEGACY_VENV_DIR = os.path.join(SCRIPT_DIR, ".venv_alicemeetingassistant")
+DEPENDENCIES = ["pydantic-ai", "requests", "pypdf", "python-pptx", "PyYAML"]
 
 
 def _bootstrap() -> None:
     """If not already inside the project venv, create it and re-exec."""
-    venv_python = os.path.join(VENV_DIR, "bin", "python")
+    venv_dir = VENV_DIR
+    if not os.path.isfile(os.path.join(VENV_DIR, "bin", "python")) and os.path.isfile(
+        os.path.join(LEGACY_VENV_DIR, "bin", "python")
+    ):
+        venv_dir = LEGACY_VENV_DIR
+    venv_python = os.path.join(venv_dir, "bin", "python")
     if os.path.abspath(sys.executable) == os.path.abspath(venv_python):
         return
 
@@ -53,9 +59,13 @@ import hashlib
 import io
 import json
 import re
+import shutil
 import tempfile
+import threading
+import time
 import unicodedata
 from pathlib import Path
+from typing import Any
 
 os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
 
@@ -76,7 +86,7 @@ MAX_CHARS = 15_000
 MAX_PAGES = 15
 MAX_BYTES = 50_000_000
 LINE_CLIP = 300
-HEADERS = {"User-Agent": "aliceutils-alicemeetingassistant"}
+HEADERS = {"User-Agent": "aliceutils-indico-assistant"}
 
 MIN_PROXY = 0.5
 MAX_PROXIES = 15
@@ -119,7 +129,7 @@ class Context:
         if token:
             self.session.headers["Authorization"] = f"Bearer {token}"
         self.token = token
-        self.cache = Path(tempfile.mkdtemp(prefix="alicemeetingassistant_"))
+        self.cache = Path(tempfile.mkdtemp(prefix="indico_assistant_"))
         self.events: dict[str, dict] = {}
         self.docs: dict[str, list[str]] = {}
         self.active: dict[int, str] | None = None
@@ -641,16 +651,64 @@ def build_agent(ctx: Context, cfg: dict[str, str], category: int) -> Agent:
     return agent
 
 
+class IndicoMattermostHandler:
+    """Keep follow-up history for each Mattermost user and channel."""
+
+    def __init__(self, cfg: dict[str, str]) -> None:
+        self.cfg = cfg
+        self.indico_token = os.environ.get("INDICO_TOKEN") or cfg.get("indico_token")
+        self.history: dict[tuple[str, str], tuple[float, int, list]] = {}
+        self.locks: dict[tuple[str, str], threading.Lock] = {}
+        self.lock = threading.Lock()
+
+    def __call__(self, request: Any) -> str:
+        key = (request.user_id, request.channel_id)
+        with self.lock:
+            session_lock = self.locks.setdefault(key, threading.Lock())
+        with session_lock:
+            now = time.monotonic()
+            with self.lock:
+                previous = self.history.get(key)
+            old_messages = None
+            turns = 0
+            if previous and now - previous[0] < 30 * 60 and previous[1] < 8:
+                old_messages = previous[2]
+                turns = previous[1]
+
+            ctx = Context(self.indico_token)
+            try:
+                agent = build_agent(ctx, self.cfg, ALICE_MEETINGS)
+                result = agent.run_sync(
+                    request.text,
+                    message_history=old_messages,
+                    usage_limits=UsageLimits(request_limit=50),
+                )
+                with self.lock:
+                    self.history[key] = (time.monotonic(), turns + 1, result.all_messages())
+                return str(result.output)
+            finally:
+                shutil.rmtree(ctx.cache, ignore_errors=True)
+
+
+def create_mattermost_handler(options: dict[str, Any]) -> IndicoMattermostHandler:
+    """Create the Indico handler used by server/mattermost_server.py."""
+    config_path = Path(options.get("config", Path(SCRIPT_DIR) / ".dir" / "indico_assistant.json"))
+    cfg = load_config(config_path)
+    global QUIET
+    QUIET = True
+    return IndicoMattermostHandler(cfg)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Answer questions about ALICE meetings on Indico with an AI agent.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Examples:\n"
-            '  python alicemeetingassistant.py "What\'s going on in the ALICE Physics Forum?"\n'
-            '  python alicemeetingassistant.py "Contributions of Jane Doe in '
+            '  python indico_assistant.py "What\'s going on in the ALICE Physics Forum?"\n'
+            '  python indico_assistant.py "Contributions of Jane Doe in '
             'https://indico.cern.ch/event/1234567/"\n'
-            "  python alicemeetingassistant.py            # interactive chat"
+            "  python indico_assistant.py            # interactive chat"
         ),
     )
     parser.add_argument(
@@ -661,7 +719,7 @@ def main() -> None:
         default=None,
         metavar="FILE",
         help="JSON file with api_key, model, optional base_url and indico_token "
-        "(default: alicemeetingassistant.json next to this script)",
+        "(default: .dir/indico_assistant.json next to this script)",
     )
     parser.add_argument(
         "--category",
@@ -675,11 +733,11 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    default_cfg = Path(SCRIPT_DIR) / "alicemeetingassistant.json"
+    default_cfg = Path(SCRIPT_DIR) / ".dir" / "indico_assistant.json"
     cfg_path = Path(args.config).expanduser() if args.config else default_cfg
     if not cfg_path.is_file():
         raise SystemExit(
-            f"Missing {cfg_path}. Copy alicemeetingassistant.json.example and set api_key and model."
+            f"Missing {cfg_path}. Copy indico_assistant.json.example and set api_key and model."
         )
     cfg = load_config(cfg_path)
     token = os.environ.get("INDICO_TOKEN") or cfg.get("indico_token")
@@ -714,7 +772,7 @@ def main() -> None:
         'Ask about ALICE meetings, e.g. "What\'s going on in the Physics Forum?".\n'
         "Commands: /multiline, /cp (copy last answer), /usage, /exit\n"
     )
-    agent.to_cli_sync(prog_name="alice-meetings", message_history=history, usage_limits=limits)
+    agent.to_cli_sync(prog_name="indico_assistant", message_history=history, usage_limits=limits)
 
 
 if __name__ == "__main__":
